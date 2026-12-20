@@ -1,0 +1,211 @@
+#!/usr/bin/python3 -I
+"""Manage a four-camera relay and YouTube publisher on Debian."""
+
+import getpass
+import json
+import os
+import re
+import subprocess as sp
+import sys
+import tempfile
+import tomllib
+from pathlib import Path
+
+ROOT = Path("/etc/reolink-live")
+APP = Path("/opt/reolink-multicam")
+CONFIG = ROOT / "cameras.toml"
+KEY = ROOT / "youtube.key"
+LIVE = "reolink-live.service"
+YT = "reolink-youtube.service"
+
+
+def write_private(path, text):
+    with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as f:
+        tmp = Path(f.name)
+        try:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+            os.replace(tmp, path)
+        finally:
+            tmp.unlink(missing_ok=True)
+
+
+def require_private(path):
+    if (
+        path.is_symlink()
+        or not path.is_file()
+        or path.stat().st_uid
+        or path.stat().st_mode & 0o077
+    ):
+        sys.exit(f"Expected a private root-owned file at {path}")
+
+
+def render(cameras):
+    if len(cameras) != 4 or len({c[0].casefold() for c in cameras}) != 4:
+        raise ValueError("Four unique UIDs required")
+    lines = ['bind = "127.0.0.1"', "bind_port = 8556"]
+    for i, values in enumerate(cameras, 1):
+        lines += [
+            "[[cameras]]",
+            f'name = "cam{i}"',
+            'discovery = "relay"',
+            'stream = "all"',
+            "idle_disconnect = true",
+        ]
+        for field, value in zip(("uid", "username", "password"), values):
+            if not value:
+                raise ValueError(f"Missing {field} for cam{i}")
+            lines.append(f"{field} = " + json.dumps(value, ensure_ascii=False))
+        lines += ["[cameras.pause]", "bridge_gaps = false"]
+    return "\n".join(lines) + "\n"
+
+
+def validate(path):
+    require_private(path)
+    try:
+        cfg = tomllib.loads(path.read_text())
+        if (
+            cfg.get("bind") != "127.0.0.1"
+            or cfg.get("bind_port") != 8556
+            or [c["name"] for c in cfg["cameras"]] != ["cam1", "cam2", "cam3", "cam4"]
+        ):
+            sys.exit("Expected cam1 through cam4 in order and loopback port 8556")
+    except (ValueError, KeyError, TypeError):
+        sys.exit("Invalid camera configuration")
+    # Run with the same privileges as the RTSP service. Suppress parser
+    # diagnostics because malformed configuration lines may contain secrets.
+    r = sp.run(
+        [
+            "systemd-run",
+            "--quiet",
+            "--collect",
+            "--wait",
+            "-p",
+            "User=bairelay-live",
+            "-p",
+            f"LoadCredential=cameras.toml:{path}",
+            "/bin/sh",
+            "-c",
+            'exec /opt/reolink-multicam/bairelay -c "$CREDENTIALS_DIRECTORY/cameras.toml" check-config >/dev/null 2>&1',
+        ]
+    )
+    if r.returncode:
+        sys.exit(
+            "Camera preflight failed. Check systemd, the service account and TOML."
+        )
+
+
+def camera_setup():
+    old = []
+    if CONFIG.exists():
+        require_private(CONFIG)
+        old = tomllib.loads(CONFIG.read_text())["cameras"]
+    shared = input("Same camera login for all four? [Y/n] ").lower() not in ("n", "no")
+    entries = []
+    for i in range(4):
+        prior = old[i] if i < len(old) else {}
+        uid = getpass.getpass(
+            f"cam{i + 1} UID (hidden, Enter keeps saved value): "
+        ).strip() or prior.get("uid", "")
+        if i and shared:
+            user, pwd = entries[0][1:]
+        else:
+            user = prior.get("username", "admin")
+            user = input(f"cam{i + 1} username [{user}]: ").strip() or user
+            pwd = getpass.getpass(
+                "Camera password (Enter keeps saved value): "
+            ) or prior.get("password", "")
+        entries.append((uid, user, pwd))
+    with tempfile.TemporaryDirectory(dir=ROOT) as d:
+        tmp = Path(d) / "cameras.toml"
+        write_private(tmp, render(entries))
+        validate(tmp)
+        os.replace(tmp, CONFIG)
+
+
+def setup(what):
+    if not sys.stdin.isatty():
+        sys.exit("Run setup from an interactive terminal")
+    if what == "cameras" or (what == "setup" and not CONFIG.exists()):
+        camera_setup()
+    if what == "key" or (what == "setup" and not KEY.exists()):
+        key = getpass.getpass("YouTube stream key (hidden): ").strip()
+        if not re.fullmatch("[A-Za-z0-9_-]{8,200}", key):
+            sys.exit("Enter the stream key alone")
+        write_private(KEY, key + "\n")
+    if not (ROOT / "options").exists() or what == "options":
+        zoom = input("Use TrackMix zoom for cam1? [Y/n] ").lower() not in ("n", "no")
+        mic = input("Camera number for audio [2]: ").strip() or "2"
+        if mic not in ("1", "2", "3", "4"):
+            sys.exit("Choose camera 1 through 4")
+        priority = input(
+            "Use experimental H.265 relay priority .170, .172, .160? [Y/n] "
+        ).lower() not in ("n", "no")
+        lens = "cam1" if zoom else ""
+        write_private(
+            ROOT / "options",
+            f"BAIRELAY_TRACKMIX_ZOOM={lens}\nBAIRELAY_KNOWN_HEVC={lens}\nBAIRELAY_HEVC_PRIORITY={int(priority)}\nAUDIO_CAMERA={mic}\n",
+        )
+    print(
+        "Existing files kept unless explicitly edited. Run multicam start or multicam restart to apply."
+    )
+
+
+def main(args):
+    if os.geteuid():
+        sys.exit("Run as root")
+    os.umask(0o077)
+    cmd = args[0] if len(args) == 1 else ""
+    if cmd in ("setup", "cameras", "key", "options"):
+        setup(cmd)
+        return
+    if cmd in ("start", "restart", "check", "enable"):
+        validate(CONFIG)
+        if cmd != "check":
+            require_private(KEY)
+            if not re.fullmatch("[A-Za-z0-9_-]{8,200}", KEY.read_text().strip()):
+                sys.exit("Run multicam key first")
+    if cmd == "check":
+        sp.run(["systemctl", "start", LIVE], check=True)
+        print("Local 10-second encode. Does not start or stop YouTube.", flush=True)
+        command = [
+            "systemd-run",
+            "--quiet",
+            "--wait",
+            "--pipe",
+            "--collect",
+            "-p",
+            "DynamicUser=yes",
+            "-p",
+            "RuntimeMaxSec=120",
+            "-p",
+            f"EnvironmentFile=-{ROOT}/options",
+            "/usr/bin/python3",
+            "-I",
+            str(APP / "worker.py"),
+            "--check",
+        ]
+    elif cmd == "logs":
+        command = ["journalctl", "-u", LIVE, "-u", YT, "-n", "50", "-f", "-o", "cat"]
+    elif cmd == "monitor":
+        command = ["/usr/bin/python3", "-I", str(APP / "monitor.py")]
+    elif cmd == "status":
+        command = ["systemctl", "is-active", LIVE, YT]
+        print("Service order: relay, YouTube", flush=True)
+    elif cmd in ("start", "restart", "stop", "enable", "disable"):
+        command = ["systemctl", cmd, LIVE, YT]
+    else:
+        sys.exit(
+            "Usage: multicam setup|cameras|key|options|check|start|stop|restart|enable|disable|status|logs|monitor"
+        )
+    raise SystemExit(sp.call(command))
+
+
+if __name__ == "__main__":
+    try:
+        main(sys.argv[1:])
+    except (ValueError, KeyError, TypeError):
+        sys.exit("Invalid inputs. Check camera entries and saved configuration.")
+    except KeyboardInterrupt:
+        raise SystemExit(130)

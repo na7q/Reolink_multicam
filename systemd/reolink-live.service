@@ -1,0 +1,23 @@
+# Managed by reolink-multicam
+[Unit]
+Description=Local Reolink RTSP feeds
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=bairelay-live
+LoadCredential=cameras.toml:/etc/reolink-live/cameras.toml
+Environment=BAIRELAY_LIVE_ONLY=1 BAIRELAY_ACCOUNT_RELAY=0 RUST_LOG=info
+EnvironmentFile=-/etc/reolink-live/options
+ExecStart=/opt/reolink-multicam/bairelay -c %d/cameras.toml rtsp
+Restart=on-failure
+RestartSec=10
+LimitCORE=0
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

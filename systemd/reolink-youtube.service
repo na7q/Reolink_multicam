@@ -1,0 +1,22 @@
+# Managed by reolink-multicam
+[Unit]
+Description=Reolink four main streams to YouTube
+Requires=reolink-live.service
+After=reolink-live.service network-online.target
+PartOf=reolink-live.service
+StartLimitIntervalSec=0
+[Service]
+DynamicUser=yes
+LoadCredential=youtube.key:/etc/reolink-live/youtube.key
+EnvironmentFile=-/etc/reolink-live/options
+ExecStart=/usr/bin/python3 -I /opt/reolink-multicam/worker.py
+Restart=always
+RestartSec=12
+TimeoutStopSec=10
+ProtectHome=true
+NoNewPrivileges=true
+LimitCORE=0
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target
